@@ -1,6 +1,6 @@
 import os
 import io
-import time 
+import time
 import base64
 import asyncio
 import urllib.request
@@ -45,28 +45,33 @@ HASTALIK_ISIMLERI = [
     "acne", "benign_nv", "diger", "eczema", "melanoma", "psoriasis", "tinea"
 ]
 
-MODEL_PATH = os.path.join(BASE_DIR, "cilt_veriseti_7_sinif_model.pth")
+MODEL_PATH = os.path.join(BASE_DIR, "models", "best_resnet50_stage2.pth")
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 def load_model():
     if not os.path.exists(MODEL_PATH):
         raise RuntimeError(f"KRİTİK HATA: Model dosyası bulunamadı -> {MODEL_PATH}")
 
-    model = models.mobilenet_v2(weights=None)
-    num_ftrs = model.classifier[1].in_features
-    model.classifier[1] = nn.Linear(num_ftrs, len(HASTALIK_ISIMLERI))
-    
-    model.load_state_dict(torch.load(MODEL_PATH, map_location=DEVICE))
+    ckpt = torch.load(MODEL_PATH, map_location=DEVICE, weights_only=False)
+    classes = ckpt["classes"] if isinstance(ckpt, dict) and "classes" in ckpt else HASTALIK_ISIMLERI
+
+    model = models.resnet50(weights=None)
+    model.fc = nn.Sequential(
+        nn.Dropout(p=0.3),
+        nn.Linear(model.fc.in_features, len(classes)),
+    )
+
+    state_dict = ckpt["model_state_dict"] if isinstance(ckpt, dict) and "model_state_dict" in ckpt else ckpt
+    model.load_state_dict(state_dict)
     model.to(DEVICE)
     model.eval()
-    print("MobileNetV2 Modeli başarıyla yüklendi ve cihazda aktif:", DEVICE)
-    return model
+    print("ResNet50 Stage2 Modeli başarıyla yüklendi ve cihazda aktif:", DEVICE)
+    return model, classes
 
-model = load_model()
+model, AKTIF_SINIFLAR = load_model()
 
 transform = transforms.Compose([
-    transforms.Resize(256),
-    transforms.CenterCrop(224),
+    transforms.Resize((224, 224)),
     transforms.ToTensor(),
     transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
 ])
@@ -124,7 +129,7 @@ def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
         
         with torch.no_grad():
             outputs = model(input_tensor)
-            probabilities = torch.nn.functional.softmax(outputs[0], dim=0)
+            probabilities = torch.nn.functional.softmax(outputs[0].float(), dim=0)
             top_prob, top_catid = torch.topk(probabilities, 3)
             
         turkce_isimler = {
@@ -141,13 +146,13 @@ def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
         for i in range(3):
             idx = top_catid[i].item()
             conf = round(top_prob[i].item() * 100, 2)
-            name = HASTALIK_ISIMLERI[idx]
+            name = AKTIF_SINIFLAR[idx]
             gercek_isim = turkce_isimler.get(name, name)
             top_3_listesi.append(f"{gercek_isim} (Model Güven Skoru: %{conf})")
 
         yan_yana_tahminler = ", ".join(top_3_listesi)
         en_yuksek_idx = top_catid[0].item()
-        en_yuksek_sinif_adi = HASTALIK_ISIMLERI[en_yuksek_idx]
+        en_yuksek_sinif_adi = AKTIF_SINIFLAR[en_yuksek_idx]
 
         if en_yuksek_sinif_adi == "diger":
             ai_raporu = (
@@ -156,8 +161,9 @@ def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
             )
         elif en_yuksek_sinif_adi == "melanoma":
             ai_raporu = (
-                "Sonucumuz melanom şüphesi taşımaktadır. "
-                "Bir dermatoloji uzman doktoru tarafından yüz yüze görülmesi tavsiye edilir."
+                "Ön analiz bulguları melanom riski işaret etmektedir. "
+                "Teledermatolojik değerlendirme tek başına yeterli olmayıp, "
+                "hastanın yüz yüze muayeneye çağrılması ve ileri tetkik planlanması önerilir."
             )
         else:
             prompt = f"""
@@ -165,22 +171,22 @@ def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
             Amacın, hastanın şikayetlerine ve yapay zeka modelimizin sunduğu ilk 3 yüzdelik tahmin oranına dayanarak hastaya özel, anlaşılır bir ön değerlendirme raporu oluşturmaktır.
 
             HASTA BİLGİLERİ:
-            - Şikayet Bölgesi: "{req.bolge}"
-            - Şikayet Süresi: "{req.sure}"
-            - Şikayet Detayı: "{req.sikayet_detayi}"
-            - Aile Öyküsü: "{req.aile_oykusu}"
+- Şikayet Bölgesi: "{req.bolge}"
+- Şikayet Süresi: "{req.sure}"
+- Şikayet Detayı: "{req.sikayet_detayi}"
+- Aile Öyküsü: "{req.aile_oykusu}"
 
             YAPAY ZEKA MODELİ TAHMİN ORANLARI:
             {yan_yana_tahminler}
 
             KATI YAZIM KURALLARI (BUNLARA KESİNLİKLE UYMALISIN):
-            1. HİÇBİR ŞEKİLDE markdown formatı KULLANMA! (Başlıklar için # işareti, kalın yazmak için ** işareti, listeler için - veya * işareti kesinlikle KULLANILMAYACAK).
-            2. Ağır tıbbi terimlerden (eritem, deskuamasyon, lezyon, fissür vb.) tamamen uzak dur, halkın anlayacağı son derece sade, günlük ve düz bir Türkçe kullan.
-            3. Metni sadece 3 adet düz paragraf şeklinde yaz. Asla alt başlık veya maddeleme yapma.
-            4. Yüzdelik oranları metin içinde KESİNLİKLE yazıyla (örneğin "yüzde yetmiş iki") YAZMA! Oranları daima rakam ve % sembolü ile (örneğin "%72.5") belirt.
-            5. İlk paragrafta hastanın şikayetini ve yapay zekanın bulgularını doğal bir metin halinde harmanlayarak özetle.
-            6. İkinci paragrafta cildi rahatlatacak günlük bakım önerileri, çevresel faktörler ve kaçınılması gerekenleri düz metin olarak anlat.
-            7. Üçüncü (son) paragrafta ise "Bu rapor bir yapay zeka klinik karar destek sistemi tarafından üretilmiş ön değerlendirme metni olup kesin tanı niteliği taşımamaktadır ve nihai tanı ile tedavi planı ancak uzman bir tabip tarafından yapılacak detaylı fiziki muayene sonucunda netleşecektir!" cümlesini kullanarak metni bitir.
+1. HİÇBİR ŞEKİLDE markdown formatı KULLANMA! (Başlıklar için # işareti, kalın yazmak için ** işareti, listeler için - veya * işareti kesinlikle KULLANILMAYACAK).
+2. Ağır tıbbi terimlerden (eritem, deskuamasyon, lezyon, fissür vb.) tamamen uzak dur, halkın anlayacağı son derece sade, günlük ve düz bir Türkçe kullan.
+3. Metni sadece 3 adet düz paragraf şeklinde yaz. Asla alt başlık veya maddeleme yapma.
+4. Yüzdelik oranları metin içinde KESİNLİKLE yazıyla (örneğin "yüzde yetmiş iki") YAZMA! Oranları daima rakam ve % sembolü ile (örneğin "%72.5") belirt.
+5. İlk paragrafta hastanın şikayetini ve yapay zekanın bulgularını doğal bir metin halinde harmanlayarak özetle.
+6. İkinci paragrafta cildi rahatlatacak günlük bakım önerileri, çevresel faktörler ve kaçınılması gerekenleri düz metin olarak anlat.
+7. Üçüncü (son) paragrafta ise "Bu rapor bir yapay zeka klinik karar destek sistemi tarafından üretilmiş ön değerlendirme metni olup kesin tanı niteliği taşımamaktadır ve nihai tanı ile tedavi planı ancak uzman bir tabip tarafından yapılacak detaylı fiziki muayene sonucunda netleşecektir!" cümlesini kullanarak metni bitir.
             """
 
             ai_raporu = ""
