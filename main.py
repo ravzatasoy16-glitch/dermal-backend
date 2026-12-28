@@ -119,9 +119,13 @@ async def startup_event():
 def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
     try:
         def decode_b64(b64_str):
-            if not b64_str: return None
+            if not b64_str:
+                return None
+            b64_str = b64_str.strip()
             if "," in b64_str:
-                b64_str = b64_str.split(",")[1]
+                b64_str = b64_str.split(",", 1)[1]
+            b64_str = "".join(b64_str.split())
+            b64_str += "=" * ((4 - len(b64_str) % 4) % 4)
             return base64.b64decode(b64_str)
 
         image_bytes = decode_b64(req.foto1_base64)
