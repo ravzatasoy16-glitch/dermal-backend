@@ -3,6 +3,7 @@ import io
 import time
 import base64
 import asyncio
+import traceback
 import urllib.request
 from datetime import datetime, timedelta
 from typing import Optional
@@ -65,7 +66,7 @@ def load_model():
     model.load_state_dict(state_dict)
     model.to(DEVICE)
     model.eval()
-    print("ResNet50 Stage2 Modeli başarıyla yüklendi ve cihazda aktif:", DEVICE)
+    print("ResNet50 Stage2 Modeli başarıyla yüklendi ve cihazda aktif:", DEVICE, flush=True)
     return model, classes
 
 model, AKTIF_SINIFLAR = load_model()
@@ -104,11 +105,11 @@ async def startup_event():
                 url = os.getenv("RENDER_URL")
                 if url:
                     urllib.request.urlopen(url)
-                    print(f"[PING] Sunucu uyanık tutuldu! ({datetime.now()})")
+                    print(f"[PING] Sunucu uyanık tutuldu! ({datetime.now()})", flush=True)
                 else:
-                    print("[PING UYARI] RENDER_URL bulunamadı, ping atılamıyor.")
+                    print("[PING UYARI] RENDER_URL bulunamadı, ping atılamıyor.", flush=True)
             except Exception as e:
-                print(f"[PING HATA] {str(e)}")
+                print(f"[PING HATA] {str(e)}", flush=True)
     
     asyncio.create_task(keep_awake())
 
@@ -195,7 +196,7 @@ def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
 
             for model_adi in denenecek_modeller:
                 if basarili_oldu: break
-                print(f"\n[SİSTEM] {model_adi} modeline bağlanılıyor...")
+                print(f"\n[SİSTEM] {model_adi} modeline bağlanılıyor...", flush=True)
                 
                 for deneme in range(3): 
                     try:
@@ -205,15 +206,15 @@ def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
                         )
                         ai_raporu = response.text.strip()
                         basarili_oldu = True
-                        print(f"[BAŞARILI] Rapor {model_adi} modelinden söküp alındı!")
+                        print(f"[BAŞARILI] Rapor {model_adi} modelinden söküp alındı!", flush=True)
                         break 
                         
                     except Exception as e:
-                        print(f"[HATA] {model_adi} (Deneme {deneme+1}/3) başarısız oldu. Sebep: {str(e)}")
+                        print(f"[HATA] {model_adi} (Deneme {deneme+1}/3) başarısız oldu. Sebep: {str(e)}", flush=True)
                         if deneme < 2:
                             time.sleep((deneme + 1) * 2)
                         else:
-                            print(f"[UYARI] {model_adi} tamamen tıkandı! Yedek modele geçiliyor...")
+                            print(f"[UYARI] {model_adi} tamamen tıkandı! Yedek modele geçiliyor...", flush=True)
             
             if not basarili_oldu or not ai_raporu:
                 ai_raporu = "Yapay zeka analiz merkezimizde geçici bir yoğunluk yaşanmaktadır. Şikayetiniz doktorunuza iletilmiştir."
@@ -227,7 +228,7 @@ def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
             supabase.storage.from_("fotograflar").upload(path1, image_bytes, {"content-type": "image/jpeg"})
             foto1_url = supabase.storage.from_("fotograflar").get_public_url(path1)
         except Exception as e:
-            print("Foto1 Storage Yükleme Hatası:", e)
+            print("Foto1 Storage Yükleme Hatası:", e, flush=True)
 
         if req.foto2_base64:
             try:
@@ -235,7 +236,8 @@ def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
                 path2 = f"{req.tc_no}_{timestamp}_f2.jpg"
                 supabase.storage.from_("fotograflar").upload(path2, f2_bytes, {"content-type": "image/jpeg"})
                 foto2_url = supabase.storage.from_("fotograflar").get_public_url(path2)
-            except Exception as e: pass
+            except Exception as e:
+                print("Foto2 Storage Yükleme Hatası:", e, flush=True)
 
         if req.foto3_base64:
             try:
@@ -243,7 +245,8 @@ def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
                 path3 = f"{req.tc_no}_{timestamp}_f3.jpg"
                 supabase.storage.from_("fotograflar").upload(path3, f3_bytes, {"content-type": "image/jpeg"})
                 foto3_url = supabase.storage.from_("fotograflar").get_public_url(path3)
-            except Exception as e: pass
+            except Exception as e:
+                print("Foto3 Storage Yükleme Hatası:", e, flush=True)
 
         # ARKA PLANDA VERİTABANINI GÜNCELLE
         guncellenecek_veri = {
@@ -253,13 +256,18 @@ def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
             "foto3": foto3_url
         }
         supabase.table("analizler").update(guncellenecek_veri).eq("id", kayit_id).execute()
-        print(f"[BAŞARILI] Arka plan işlemi tamamlandı ve veritabanı güncellendi! Kayıt ID: {kayit_id}")
+        print(f"[BAŞARILI] Arka plan işlemi tamamlandı ve veritabanı güncellendi! Kayıt ID: {kayit_id}", flush=True)
 
     except Exception as e:
-        print(f"[ARKA PLAN KRİTİK HATA] {str(e)}")
+        print(f"[ARKA PLAN KRİTİK HATA] {str(e)}", flush=True)
+        traceback.print_exc()
         try:
-            supabase.table("analizler").update({"ai_on_tani": "Analiz sırasında beklenmeyen bir hata oluştu."}).eq("id", kayit_id).execute()
-        except: pass
+            supabase.table("analizler").update({
+                "ai_on_tani": f"Analiz sırasında beklenmeyen bir hata oluştu: {str(e)}",
+                "durum": "hata"
+            }).eq("id", kayit_id).execute()
+        except Exception as db_e:
+            print(f"[SUPABASE HATA GÜNCELLEME HATASI] {str(db_e)}", flush=True)
 
 
 # ========================================================
