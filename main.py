@@ -1,5 +1,6 @@
 import os
 import io
+import gc
 import time
 import base64
 import asyncio
@@ -80,6 +81,7 @@ transform = transforms.Compose([
     transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
 ])
 
+# --- 3 FOTOĞRAF ZORUNLU ---
 class DegerlendirmeRequest(BaseModel):
     tc_no: str
     sikayet_detayi: str
@@ -88,8 +90,8 @@ class DegerlendirmeRequest(BaseModel):
     aile_oykusu: str
     tarih: Optional[str] = None
     foto1_base64: str
-    foto2_base64: Optional[str] = None
-    foto3_base64: Optional[str] = None
+    foto2_base64: str
+    foto3_base64: str
 
 # ========================================================
 # SUNUCUYU UYANIK TUTAN PING SİSTEMİ
@@ -116,67 +118,96 @@ async def startup_event():
     asyncio.create_task(keep_awake())
 
 # ========================================================
-# ARKA PLANDA ÇALIŞACAK DEV FONKSİYON
+# YARDIMCI FONKSİYONLAR
+# ========================================================
+def decode_b64(b64_str: str) -> Optional[bytes]:
+    if not b64_str:
+        return None
+    b64_str = b64_str.strip()
+    if "," in b64_str:
+        b64_str = b64_str.split(",", 1)[1]
+    b64_str = "".join(b64_str.split())
+    b64_str += "=" * ((4 - len(b64_str) % 4) % 4)
+    return base64.b64decode(b64_str)
+
+def kucult_pil_gorsel(pil_img: Image.Image, max_boyut: int = 800, kalite: int = 75) -> Image.Image:
+    """Gemini için bellek dostu küçültülmüş ve JPEG sıkıştırılmış görsel döner."""
+    kopya = pil_img.copy()
+    kopya.thumbnail((max_boyut, max_boyut))
+    buf = io.BytesIO()
+    kopya.save(buf, format="JPEG", quality=kalite, optimize=True)
+    kopya.close()
+    del kopya
+    buf.seek(0)
+    kucuk_img = Image.open(buf).convert("RGB")
+    kucuk_img.load()
+    buf.close()
+    del buf
+    return kucuk_img
+
+# ========================================================
+# ARKA PLANDA ÇALIŞACAK ANALİZ FONKSİYONU (512 MB RAM DOSTU)
 # ========================================================
 def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
+    gemini_gorselleri = []
+    toplam_probs = None
+    basarili_foto_sayisi = 0
+
     try:
-        def decode_b64(b64_str):
-            if not b64_str:
-                return None
-            b64_str = b64_str.strip()
-            if "," in b64_str:
-                b64_str = b64_str.split(",", 1)[1]
-            b64_str = "".join(b64_str.split())
-            b64_str += "=" * ((4 - len(b64_str) % 4) % 4)
-            return base64.b64decode(b64_str)
-
-        image_bytes = decode_b64(req.foto1_base64)
-        if not image_bytes:
-            raise ValueError("1. fotoğraf base64 verisi çözülemedi.")
-
-        # 1) ÖNCE FOTOĞRAFLARI STORAGE'A YÜKLE VE DB'YE YAZ (Restart koruması)
         timestamp = int(time.time())
-        foto1_url, foto2_url, foto3_url = None, None, None
+        foto_b64_list = [req.foto1_base64, req.foto2_base64, req.foto3_base64]
+        foto_urls = [None, None, None]
 
-        try:
-            path1 = f"{req.tc_no}_{timestamp}_f1.jpg"
-            supabase.storage.from_("fotograflar").upload(path1, image_bytes, {"content-type": "image/jpeg"})
-            foto1_url = supabase.storage.from_("fotograflar").get_public_url(path1)
-        except Exception as e:
-            print("Foto1 Storage Yükleme Hatası:", e, flush=True)
+        # 1) HER FOTOĞRAFI TEK TEK İŞLE: DECODE -> STORAGE -> RESNET50 -> KÜÇÜLT -> TEMİZLE
+        for i, b64_str in enumerate(foto_b64_list, start=1):
+            img_bytes = decode_b64(b64_str)
+            if not img_bytes:
+                raise ValueError(f"{i}. fotoğraf base64 verisi çözülemedi.")
 
-        if req.foto2_base64:
+            # Storage yüklemesi
             try:
-                f2_bytes = decode_b64(req.foto2_base64)
-                path2 = f"{req.tc_no}_{timestamp}_f2.jpg"
-                supabase.storage.from_("fotograflar").upload(path2, f2_bytes, {"content-type": "image/jpeg"})
-                foto2_url = supabase.storage.from_("fotograflar").get_public_url(path2)
+                path = f"{req.tc_no}_{timestamp}_f{i}.jpg"
+                supabase.storage.from_("fotograflar").upload(path, img_bytes, {"content-type": "image/jpeg"})
+                foto_urls[i - 1] = supabase.storage.from_("fotograflar").get_public_url(path)
             except Exception as e:
-                print("Foto2 Storage Yükleme Hatası:", e, flush=True)
+                print(f"Foto{i} Storage Yükleme Hatası:", e, flush=True)
 
-        if req.foto3_base64:
-            try:
-                f3_bytes = decode_b64(req.foto3_base64)
-                path3 = f"{req.tc_no}_{timestamp}_f3.jpg"
-                supabase.storage.from_("fotograflar").upload(path3, f3_bytes, {"content-type": "image/jpeg"})
-                foto3_url = supabase.storage.from_("fotograflar").get_public_url(path3)
-            except Exception as e:
-                print("Foto3 Storage Yükleme Hatası:", e, flush=True)
+            # ResNet50 analizi ve Gemini için küçültme
+            with Image.open(io.BytesIO(img_bytes)) as img:
+                rgb_img = img.convert("RGB")
 
+                # Tensor & tahmin
+                input_tensor = transform(rgb_img).unsqueeze(0).to(DEVICE)
+                with torch.no_grad():
+                    outputs = model(input_tensor)
+                    probs = torch.nn.functional.softmax(outputs[0].float(), dim=0).cpu()
+
+                if toplam_probs is None:
+                    toplam_probs = probs
+                else:
+                    toplam_probs = toplam_probs + probs
+                basarili_foto_sayisi += 1
+
+                # Gemini için küçültülmüş kopya
+                gemini_gorselleri.append(kucult_pil_gorsel(rgb_img, max_boyut=800, kalite=75))
+
+                # Ara nesneleri hemen temizle
+                rgb_img.close()
+                del rgb_img, input_tensor, outputs, probs
+
+            del img_bytes
+            gc.collect()
+
+        # Storage linklerini DB'ye yaz (Restart koruması)
         supabase.table("analizler").update({
-            "foto1": foto1_url,
-            "foto2": foto2_url,
-            "foto3": foto3_url,
+            "foto1": foto_urls[0],
+            "foto2": foto_urls[1],
+            "foto3": foto_urls[2],
         }).eq("id", kayit_id).execute()
 
-        # 2) RESNET50 ANALİZİ
-        image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-        input_tensor = transform(image).unsqueeze(0).to(DEVICE)
-
-        with torch.no_grad():
-            outputs = model(input_tensor)
-            probabilities = torch.nn.functional.softmax(outputs[0].float(), dim=0)
-            top_prob, top_catid = torch.topk(probabilities, 3)
+        # 2) 3 FOTOĞRAFIN ORTALAMA OLASILIK HESABI
+        ortalama_probs = toplam_probs / basarili_foto_sayisi
+        top_prob, top_catid = torch.topk(ortalama_probs, 3)
 
         turkce_isimler = {
             "acne": "Akne (Sivilce)",
@@ -194,46 +225,49 @@ def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
             conf = round(top_prob[i].item() * 100, 2)
             name = AKTIF_SINIFLAR[idx]
             gercek_isim = turkce_isimler.get(name, name)
-            top_3_listesi.append(f"{gercek_isim} (Model Güven Skoru: %{conf})")
+            top_3_listesi.append(f"{gercek_isim} (Ortalama Güven Skoru: %{conf})")
 
         yan_yana_tahminler = ", ".join(top_3_listesi)
         en_yuksek_idx = top_catid[0].item()
         en_yuksek_sinif_adi = AKTIF_SINIFLAR[en_yuksek_idx]
 
-        # 3) GEMINI / KURAL TABANLI RAPOR
+        del toplam_probs, ortalama_probs
+        gc.collect()
+
+        # 3) GEMINI / KURAL TABANLI HEKİM RAPORU
         if en_yuksek_sinif_adi == "diger":
             ai_raporu = (
-                "Bu görsel ana hastalık sınıflarımızla eşleşmemiş ve diğer grup kategorisine aittir. "
-                "Bu yüzden yapay zeka raporu sunulamamaktadır."
+                "Gönderilen üç görselin ortalama analiz sonucu ana hastalık sınıflarıyla eşleşmemiş ve diğer kategorisine girmiştir. "
+                "Bu nedenle otomatik ön değerlendirme raporu üretilememiştir; görsellerin ve hasta şikayetlerinin doğrudan hekim tarafından değerlendirilmesi uygundur."
             )
         elif en_yuksek_sinif_adi == "melanoma":
             ai_raporu = (
-                "Ön analiz bulguları melanom riski işaret etmektedir. "
-                "Teledermatolojik değerlendirme tek başına yeterli olmayıp, "
-                "hastanın yüz yüze muayeneye çağrılması ve ileri tetkik planlanması önerilir."
+                "Üç görselin ortalama ön analiz bulguları melanom riski işaret etmektedir. "
+                "Teledermatolojik ön değerlendirme tek başına yeterli olmayıp, hastanın yüz yüze dermatoskopik muayeneye çağrılması ve ileri tetkik planlanması hekim takdirindedir."
             )
         else:
             prompt = f"""
-            Sen hastalarla anlaşılır ve sade bir dille iletişim kuran bir sağlık asistanısın. 
-            Amacın, hastanın şikayetlerine ve yapay zeka modelimizin sunduğu ilk 3 yüzdelik tahmin oranına dayanarak hastaya özel, anlaşılır bir ön değerlendirme raporu oluşturmaktır.
+Sen bir dermatoloji klinik karar destek sistemi için hekime yönelik ön rapor hazırlayan bir asistansın.
+Bu metin hastaya gitmez; doğrudan muayene öncesinde doktora yol göstermek için hazırlanır.
 
-            HASTA BİLGİLERİ:
+HASTA BİLGİLERİ:
 - Şikayet Bölgesi: "{req.bolge}"
 - Şikayet Süresi: "{req.sure}"
 - Şikayet Detayı: "{req.sikayet_detayi}"
 - Aile Öyküsü: "{req.aile_oykusu}"
 
-            YAPAY ZEKA MODELİ TAHMİN ORANLARI:
-            {yan_yana_tahminler}
+3 FOTOĞRAFLIK ORTALAMA ÖN ANALİZ TAHMİN ORANLARI:
+{yan_yana_tahminler}
 
-            KATI YAZIM KURALLARI (BUNLARA KESİNLİKLE UYMALISIN):
-1. HİÇBİR ŞEKİLDE markdown formatı KULLANMA! (Başlıklar için # işareti, kalın yazmak için ** işareti, listeler için - veya * işareti kesinlikle KULLANILMAYACAK).
-2. Ağır tıbbi terimlerden (eritem, deskuamasyon, lezyon, fissür vb.) tamamen uzak dur, halkın anlayacağı son derece sade, günlük ve düz bir Türkçe kullan.
-3. Metni sadece 3 adet düz paragraf şeklinde yaz. Asla alt başlık veya maddeleme yapma.
-4. Yüzdelik oranları metin içinde KESİNLİKLE yazıyla (örneğin "yüzde yetmiş iki") YAZMA! Oranları daima rakam ve % sembolü ile (örneğin "%72.5") belirt.
-5. İlk paragrafta hastanın şikayetini ve yapay zekanın bulgularını doğal bir metin halinde harmanlayarak özetle.
-6. İkinci paragrafta cildi rahatlatacak günlük bakım önerileri, çevresel faktörler ve kaçınılması gerekenleri düz metin olarak anlat.
-7. Üçüncü (son) paragrafta ise "Bu rapor bir yapay zeka klinik karar destek sistemi tarafından üretilmiş ön değerlendirme metni olup kesin tanı niteliği taşımamaktadır ve nihai tanı ile tedavi planı ancak uzman bir tabip tarafından yapılacak detaylı fiziki muayene sonucunda netleşecektir!" cümlesini kullanarak metni bitir.
+KATI YAZIM KURALLARI:
+1. HİÇBİR ŞEKİLDE markdown formatı KULLANMA (#, **, -, * vb. yasak). Sadece düz paragraflar yaz.
+2. Hastaya doğrudan hitap etme ("durumunuz", "kaçınmalısınız", "kaşımamalısınız" gibi ifadeler kullanma). Metin hekime hitaben nesnel olsun.
+3. Ağır tıbbi/Latince terimlere boğma; hekimin kolayca okuyabileceği sade ve anlaşılır bir Türkçe kullan.
+4. Paragraf sayısını 3 ile sınırlama; konunun akışına göre en az 3, en fazla 6 düz paragraf yaz (gerektiğinde 3-4 paragrafta da tamamlayabilirsin).
+5. Yüzdelik oranları yazıyla yazma; daima "%72.5" gibi rakam ve % sembolüyle belirt.
+6. İlk paragrafta hastanın şikayetini, süresini, aile öyküsünü, üç görselin genel görünümünü ve öne çıkan olasılıkları özetle.
+7. Aradaki paragraflarda hekimin görüşmede hastaya önerebileceği günlük bakım notlarını, dikkat edilmesi gereken etkenleri ve ek sorgulanabilecek noktaları pratik öneri diliyle aktar.
+8. Son paragrafta şu çerçeveyi koru: "Bu rapor bir yapay zeka klinik karar destek sistemi tarafından üretilmiş ön değerlendirme metni olup kesin tanı niteliği taşımamaktadır; nihai tanı ve tedavi planı uzman hekim muayenesi sonucunda netleşecektir."
             """
 
             ai_raporu = ""
@@ -243,17 +277,17 @@ def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
             for model_adi in denenecek_modeller:
                 if basarili_oldu:
                     break
-                print(f"\n[SİSTEM] {model_adi} modeline bağlanılıyor...", flush=True)
+                print(f"\n[SİSTEM] {model_adi} modeline bağlanılıyor (3 görsel)...", flush=True)
 
                 for deneme in range(3):
                     try:
                         response = client.models.generate_content(
                             model=model_adi,
-                            contents=[prompt, image]
+                            contents=[prompt, *gemini_gorselleri]
                         )
                         ai_raporu = response.text.strip()
                         basarili_oldu = True
-                        print(f"[BAŞARILI] Rapor {model_adi} modelinden söküp alındı!", flush=True)
+                        print(f"[BAŞARILI] Rapor {model_adi} modelinden alındı!", flush=True)
                         break
 
                     except Exception as e:
@@ -261,10 +295,10 @@ def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
                         if deneme < 2:
                             time.sleep((deneme + 1) * 2)
                         else:
-                            print(f"[UYARI] {model_adi} tamamen tıkandı! Yedek modele geçiliyor...", flush=True)
+                            print(f"[UYARI] {model_adi} tıkandı! Yedek modele geçiliyor...", flush=True)
 
             if not basarili_oldu or not ai_raporu:
-                ai_raporu = "Yapay zeka analiz merkezimizde geçici bir yoğunluk yaşanmaktadır. Şikayetiniz doktorunuza iletilmiştir."
+                ai_raporu = "Yapay zeka ön raporu şu an üretilemedi; hastanın şikayetleri ve görselleri inceleme ekranında yer almaktadır."
 
         # 4) RAPORU VERİTABANINA YAZ
         supabase.table("analizler").update({
@@ -282,6 +316,15 @@ def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
             }).eq("id", kayit_id).execute()
         except Exception as db_e:
             print(f"[SUPABASE HATA GÜNCELLEME HATASI] {str(db_e)}", flush=True)
+    finally:
+        # Gemini görsellerini ne olursa olsun bellekten temizle
+        for g_img in gemini_gorselleri:
+            try:
+                g_img.close()
+            except Exception:
+                pass
+        gemini_gorselleri.clear()
+        gc.collect()
 
 
 # ========================================================
@@ -290,8 +333,11 @@ def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
 @app.post("/on-degerlendirme-json")
 async def on_degerlendirme_json(req: DegerlendirmeRequest, background_tasks: BackgroundTasks):
     try:
-        if not req.foto1_base64:
-            raise HTTPException(status_code=400, detail="Fotoğraf verisi alınamadı, lütfen tekrar deneyin.")
+        if not req.foto1_base64 or not req.foto2_base64 or not req.foto3_base64:
+            raise HTTPException(
+                status_code=400,
+                detail="Analiz için 3 fotoğrafın tamamının yüklenmesi zorunludur."
+            )
 
         guncel_tarih_saat = datetime.now(ISTANBUL_TZ).strftime("%Y-%m-%dT%H:%M:%S%z")
         guncel_tarih_saat = f"{guncel_tarih_saat[:-2]}:{guncel_tarih_saat[-2:]}"
