@@ -204,7 +204,7 @@ def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
         if en_yuksek_sinif_adi == "diger":
             ai_raporu = (
                 "Bu görsel ana hastalık sınıflarımızla eşleşmemiş ve diğer grup kategorisine aittir. "
-                "Bu nedenle otomatik ön değerlendirme raporu üretilememiştir; görsel ve şikayetlerin doğrudan hekim tarafından değerlendirilmesi uygundur."
+                "Bu yüzden yapay zeka raporu sunulamamaktadır."
             )
         elif en_yuksek_sinif_adi == "melanoma":
             ai_raporu = (
@@ -214,27 +214,26 @@ def arka_planda_analiz_yap(req: DegerlendirmeRequest, kayit_id: int):
             )
         else:
             prompt = f"""
-Sen bir dermatoloji klinik karar destek sistemi için hekime yönelik ön rapor hazırlayan bir asistansın.
-Bu metin hastaya gitmez; doğrudan muayene öncesinde doktora yol göstermek için hazırlanır.
+            Sen hastalarla anlaşılır ve sade bir dille iletişim kuran bir sağlık asistanısın. 
+            Amacın, hastanın şikayetlerine ve yapay zeka modelimizin sunduğu ilk 3 yüzdelik tahmin oranına dayanarak hastaya özel, anlaşılır bir ön değerlendirme raporu oluşturmaktır.
 
-OLGU BİLGİLERİ:
+            HASTA BİLGİLERİ:
 - Şikayet Bölgesi: "{req.bolge}"
 - Şikayet Süresi: "{req.sure}"
 - Şikayet Detayı: "{req.sikayet_detayi}"
 - Aile Öyküsü: "{req.aile_oykusu}"
 
-ÖN ANALİZ TAHMİN ORANLARI:
-{yan_yana_tahminler}
+            YAPAY ZEKA MODELİ TAHMİN ORANLARI:
+            {yan_yana_tahminler}
 
-KATI YAZIM KURALLARI:
-1. HİÇBİR ŞEKİLDE markdown formatı KULLANMA (#, **, -, * vb. yasak). Sadece düz paragraflar yaz.
-2. Hastaya doğrudan hitap etme ("durumunuz", "kaçınmalısınız", "kaşımamalısınız" gibi ifadeler kullanma). Metin hekime hitaben nesnel olsun.
-3. Ağır tıbbi/Latince terimlere boğma; hekimin kolayca okuyabileceği sade ve anlaşılır bir Türkçe kullan.
-4. Paragraf sayısını 3 ile sınırlama; konunun akışına göre en az 3, en fazla 6 düz paragraf yaz (gerektiğinde 3-4 paragrafta da tamamlayabilirsin).
-5. Yüzdelik oranları yazıyla yazma; daima "%72.5" gibi rakam ve % sembolüyle belirt.
-6. İlk paragrafta olgunun şikayetini, süresini, aile öyküsünü ve öne çıkan olasılıkları özetle.
-7. Aradaki paragraflarda hekimin görüşmede hastaya önerebileceği günlük bakım notlarını, dikkat edilmesi gereken etkenleri ve ek sorgulanabilecek noktaları pratik öneri diliyle aktar.
-8. Son paragrafta şu çerçeveyi koru: "Bu rapor bir yapay zeka klinik karar destek sistemi tarafından üretilmiş ön değerlendirme metni olup kesin tanı niteliği taşımamaktadır; nihai tanı ve tedavi planı uzman hekim muayenesi sonucunda netleşecektir."
+            KATI YAZIM KURALLARI (BUNLARA KESİNLİKLE UYMALISIN):
+1. HİÇBİR ŞEKİLDE markdown formatı KULLANMA! (Başlıklar için # işareti, kalın yazmak için ** işareti, listeler için - veya * işareti kesinlikle KULLANILMAYACAK).
+2. Ağır tıbbi terimlerden (eritem, deskuamasyon, lezyon, fissür vb.) tamamen uzak dur, halkın anlayacağı son derece sade, günlük ve düz bir Türkçe kullan.
+3. Metni sadece 3 adet düz paragraf şeklinde yaz. Asla alt başlık veya maddeleme yapma.
+4. Yüzdelik oranları metin içinde KESİNLİKLE yazıyla (örneğin "yüzde yetmiş iki") YAZMA! Oranları daima rakam ve % sembolü ile (örneğin "%72.5") belirt.
+5. İlk paragrafta hastanın şikayetini ve yapay zekanın bulgularını doğal bir metin halinde harmanlayarak özetle.
+6. İkinci paragrafta cildi rahatlatacak günlük bakım önerileri, çevresel faktörler ve kaçınılması gerekenleri düz metin olarak anlat.
+7. Üçüncü (son) paragrafta ise "Bu rapor bir yapay zeka klinik karar destek sistemi tarafından üretilmiş ön değerlendirme metni olup kesin tanı niteliği taşımamaktadır ve nihai tanı ile tedavi planı ancak uzman bir tabip tarafından yapılacak detaylı fiziki muayene sonucunda netleşecektir!" cümlesini kullanarak metni bitir.
             """
 
             ai_raporu = ""
@@ -265,7 +264,7 @@ KATI YAZIM KURALLARI:
                             print(f"[UYARI] {model_adi} tamamen tıkandı! Yedek modele geçiliyor...", flush=True)
 
             if not basarili_oldu or not ai_raporu:
-                ai_raporu = "Yapay zeka analiz merkezinde geçici bir yoğunluk yaşanmaktadır. Olgunun şikayetleri ve görselleri doğrudan hekime iletilmiştir."
+                ai_raporu = "Yapay zeka analiz merkezimizde geçici bir yoğunluk yaşanmaktadır. Şikayetiniz doktorunuza iletilmiştir."
 
         # 4) RAPORU VERİTABANINA YAZ
         supabase.table("analizler").update({
